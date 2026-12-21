@@ -1,0 +1,192 @@
+{
+  "audit_trail_entry_count": 12,
+  "audit_trail_sample": [
+    {
+      "detail": "valid=1 missing=0 blocked=0 truncated=0",
+      "escalated": false,
+      "fallback_used": false,
+      "latency_ms": 0.21,
+      "outcome": "ok",
+      "provider": "",
+      "row_key": "user_001",
+      "rule_triggered": "",
+      "stage": "intake_validate",
+      "timestamp_utc": "2026-12-21T18:51:43.443545+00:00",
+      "trace_id": "99af63253c3448ee"
+    },
+    {
+      "detail": "issue_guess=missing_part part_guess=rear_bumper reqs=5",
+      "escalated": false,
+      "fallback_used": false,
+      "latency_ms": 0.32,
+      "outcome": "ok",
+      "provider": "",
+      "row_key": "user_001",
+      "rule_triggered": "none",
+      "stage": "extract_context",
+      "timestamp_utc": "2026-12-21T18:51:43.444103+00:00",
+      "trace_id": "99af63253c3448ee"
+    },
+    {
+      "detail": "model=offline-rule-baseline-v1 attempts=1",
+      "escalated": true,
+      "fallback_used": true,
+      "latency_ms": 0.4,
+      "outcome": "not_enough_information",
+      "provider": "offline_deterministic",
+      "row_key": "user_001",
+      "rule_triggered": "",
+      "stage": "vision_review",
+      "timestamp_utc": "2026-12-21T18:51:43.444640+00:00",
+      "trace_id": "99af63253c3448ee"
+    },
+    {
+      "detail": "",
+      "escalated": true,
+      "fallback_used": true,
+      "latency_ms": 0.01,
+      "outcome": "passed",
+      "provider": "offline_deterministic",
+      "row_key": "user_001",
+      "rule_triggered": "contract_ok",
+      "stage": "verify_gate",
+      "timestamp_utc": "2026-12-21T18:51:43.444767+00:00",
+      "trace_id": "99af63253c3448ee"
+    },
+    {
+      "detail": "valid=2 missing=0 blocked=0 truncated=0",
+      "escalated": false,
+      "fallback_used": false,
+      "latency_ms": 0.49,
+      "outcome": "ok",
+      "provider": "",
+      "row_key": "user_002",
+      "rule_triggered": "",
+      "stage": "intake_validate",
+      "timestamp_utc": "2026-12-21T18:51:43.461361+00:00",
+      "trace_id": "904d368fff434bb6"
+    },
+    {
+      "detail": "issue_guess=scratch part_guess=front_bumper reqs=3",
+      "escalated": false,
+      "fallback_used": false,
+      "latency_ms": 0.34,
+      "outcome": "ok",
+      "provider": "",
+      "row_key": "user_002",
+      "rule_triggered": "none",
+      "stage": "extract_context",
+      "timestamp_utc": "2026-12-21T18:51:43.461905+00:00",
+      "trace_id": "904d368fff434bb6"
+    },
+    {
+      "detail": "model=offline-rule-baseline-v1 attempts=1",
+      "escalated": true,
+      "fallback_used": true,
+      "latency_ms": 0.78,
+      "outcome": "not_enough_information",
+      "provider": "offline_deterministic",
+      "row_key": "user_002",
+      "rule_triggered": "",
+      "stage": "vision_review",
+      "timestamp_utc": "2026-12-21T18:51:43.462940+00:00",
+      "trace_id": "904d368fff434bb6"
+    },
+    {
+      "detail": "",
+      "escalated": true,
+      "fallback_used": true,
+      "latency_ms": 0.03,
+      "outcome": "passed",
+      "provider": "offline_deterministic",
+      "row_key": "user_002",
+      "rule_triggered": "contract_ok",
+      "stage": "verify_gate",
+      "timestamp_utc": "2026-12-21T18:51:43.463206+00:00",
+      "trace_id": "904d368fff434bb6"
+    }
+  ],
+  "columns": [
+    "user_id",
+    "image_paths",
+    "user_claim",
+    "claim_object",
+    "evidence_standard_met",
+    "evidence_standard_met_reason",
+    "risk_flags",
+    "issue_type",
+    "object_part",
+    "claim_status",
+    "claim_status_justification",
+    "supporting_image_ids",
+    "valid_image",
+    "severity"
+  ],
+  "mode": "offline_deterministic",
+  "offline_mode": true,
+  "provider_stats": {
+    "blocked_image_paths_total": 0,
+    "completion_tokens_total": 460,
+    "prompt_tokens_total": 5189,
+    "provider_attempts": {
+      "offline_deterministic": 3
+    },
+    "provider_calls_total": 3,
+    "rows_without_usable_images": 0,
+    "successful_providers": [
+      "offline_deterministic"
+    ],
+    "verify_violations_total": 0
+  },
+  "rows_processed": 3,
+  "sample_rows": [
+    {
+      "claim_object": "car",
+      "claim_status": "not_enough_information",
+      "claim_status_justification": "Offline deterministic mode verified 1 readable image file(s) (img_1); visual damage adjudication requires a live vision model or human review.",
+      "evidence_standard_met": "false",
+      "evidence_standard_met_reason": "Offline deterministic mode verified 1 readable image file(s) (img_1); visual damage adjudication requires a live vision model or human review.",
+      "image_paths": "images/sample/case_001/img_1.jpg",
+      "issue_type": "dent",
+      "object_part": "unknown",
+      "risk_flags": "manual_review_required",
+      "severity": "unknown",
+      "supporting_image_ids": "img_1",
+      "user_claim": "Customer: Hi, I found new damage on my car after it was parked outside overnight. | Support: Sorry to hear that. Can you describe what changed? | Customer: The back of the car has a dent now. It was not there before. | Support: Did anything else break or is it mostly body damage? | Customer: Mostly the rear bumper area. I attached the photo I took this morning.",
+      "user_id": "user_001",
+      "valid_image": "true"
+    },
+    {
+      "claim_object": "car",
+      "claim_status": "not_enough_information",
+      "claim_status_justification": "Offline deterministic mode verified 2 readable image file(s) (img_1, img_2); visual damage adjudication requires a live vision model or human review.",
+      "evidence_standard_met": "false",
+      "evidence_standard_met_reason": "Offline deterministic mode verified 2 readable image file(s) (img_1, img_2); visual damage adjudication requires a live vision model or human review.",
+      "image_paths": "images/sample/case_002/img_1.jpg;images/sample/case_002/img_2.jpg",
+      "issue_type": "scratch",
+      "object_part": "unknown",
+      "risk_flags": "manual_review_required",
+      "severity": "unknown",
+      "supporting_image_ids": "img_1;img_2",
+      "user_claim": "Customer: Parking lot mein meri car ko scrape lag gaya. | Support: Aap kis type ka damage report karna chahte hain? | Customer: Front side par mark aa gaya hai, bumper ke upar. | Support: Light damage hai ya body par scratch? | Customer: Light theek hai, front bumper par scratch hai. Photos upload kar diye hain.",
+      "user_id": "user_002",
+      "valid_image": "true"
+    },
+    {
+      "claim_object": "car",
+      "claim_status": "not_enough_information",
+      "claim_status_justification": "Offline deterministic mode verified 2 readable image file(s) (img_1, img_2); visual damage adjudication requires a live vision model or human review.",
+      "evidence_standard_met": "false",
+      "evidence_standard_met_reason": "Offline deterministic mode verified 2 readable image file(s) (img_1, img_2); visual damage adjudication requires a live vision model or human review.",
+      "image_paths": "images/sample/case_003/img_1.jpg;images/sample/case_003/img_2.jpg",
+      "issue_type": "crack",
+      "object_part": "unknown",
+      "risk_flags": "manual_review_required;user_history_risk",
+      "severity": "unknown",
+      "supporting_image_ids": "img_1;img_2",
+      "user_claim": "Customer: I am opening a claim for my windshield. | Support: What happened? | Customer: A small stone hit it while I was driving and now there is a crack spreading from that spot. | Support: Is the car otherwise okay? | Customer: Yes, this is only about the front glass. I added the pictures I have.",
+      "user_id": "user_004",
+      "valid_image": "true"
+    }
+  ]
+}

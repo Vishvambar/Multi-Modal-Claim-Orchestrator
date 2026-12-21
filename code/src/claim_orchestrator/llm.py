@@ -20,7 +20,28 @@ from .utils import project_root
 
 
 class ProviderError(RuntimeError):
-    pass
+    """Base error raised by text LLM providers."""
+
+
+class ProviderTimeoutError(ProviderError):
+    """Raised when an upstream LLM provider call times out."""
+
+
+class ProviderUpstreamError(ProviderError):
+    """Raised when an upstream LLM provider returns a transient/server error."""
+
+
+def _classify_text_provider_error(name: str, exc: Exception) -> ProviderError:
+    message = str(exc)
+    lowered = message.lower()
+    if isinstance(exc, TimeoutError) or "timeout" in lowered or "timed out" in lowered:
+        return ProviderTimeoutError(f"{name} timed out: {message}")
+    if any(
+        token in lowered
+        for token in ("429", "502", "503", "504", "rate limit", "temporarily unavailable")
+    ):
+        return ProviderUpstreamError(f"{name} upstream error: {message}")
+    return ProviderError(f"{name} error: {message}")
 
 
 class Provider(Protocol):
@@ -145,7 +166,9 @@ class OpenAICompatibleProvider:
                 )
                 return _parse_json_object(content)
             except Exception as exc:  # noqa: BLE001
-                last_error = exc
+                last_error = _classify_text_provider_error(self.name, exc)
+        if isinstance(last_error, ProviderError):
+            raise last_error
         raise ProviderError(
             f"{self.name} failed after {self.retries} attempts: {last_error}"
         )

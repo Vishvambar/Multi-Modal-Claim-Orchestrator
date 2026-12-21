@@ -8,10 +8,21 @@ import time
 from pathlib import Path
 from typing import Any
 
-from .artifacts import create_run_dir, write_json, write_jsonl, write_text
+from .artifacts import (
+    create_run_dir,
+    write_csv_atomic,
+    write_json,
+    write_jsonl,
+    write_text,
+)
 from .claim_review_config import ClaimReviewConfig, load_claim_review_config
 from .contracts import RunSummary
-from .image_utils import image_ids_from_raw, split_image_paths
+from .image_utils import (
+    ImageValidationError,
+    image_ids_from_raw,
+    resolve_safe_image_path,
+    split_image_paths,
+)
 from .multimodal_evaluation import evaluate_claim_review_csv
 from .multimodal_helpers import (
     filter_relevant_requirements,
@@ -22,6 +33,7 @@ from .multimodal_helpers import (
     parse_claim_issue_type,
     parse_object_part,
 )
+from .observability import AuditTrail, StructuredLogger, new_trace_id
 from .prompts import read_prompt
 from .utils import (
     ensure_directory,
@@ -82,11 +94,7 @@ def _read_input_rows(path: Path) -> list[dict[str, str]]:
 def _write_output_csv(
     path: Path, rows: list[dict[str, str]], header: list[str]
 ) -> None:
-    path.parent.mkdir(parents=True, exist_ok=True)
-    with path.open("w", encoding="utf-8", newline="") as handle:
-        writer = csv.DictWriter(handle, fieldnames=header)
-        writer.writeheader()
-        writer.writerows(rows)
+    write_csv_atomic(path, rows, header)
 
 
 def _load_resume_rows(
@@ -95,8 +103,9 @@ def _load_resume_rows(
     input_rows: list[dict[str, str]],
     header: list[str],
     identity_columns: list[str],
+    logger: StructuredLogger | None = None,
 ) -> list[dict[str, str]]:
-    if not path.exists() or not os.getenv("ORCH_RESUME_OUTPUT", "true").lower() in {
+    if not path.exists() or os.getenv("ORCH_RESUME_OUTPUT", "true").lower() not in {
         "1",
         "true",
         "yes",
@@ -104,11 +113,27 @@ def _load_resume_rows(
         return []
     try:
         existing_rows = _read_input_rows(path)
-    except Exception:  # noqa: BLE001
+    except (OSError, csv.Error, UnicodeDecodeError) as exc:
+        if logger is not None:
+            logger.emit(
+                level="WARNING",
+                event="resume_load_failed",
+                stage="intake_validate",
+                outcome="restarting_fresh",
+                detail=f"Could not read existing checkpoint {path.name}: {exc}",
+            )
         return []
     if not existing_rows:
         return []
     if any(column not in existing_rows[0] for column in header):
+        if logger is not None:
+            logger.emit(
+                level="WARNING",
+                event="resume_header_mismatch",
+                stage="intake_validate",
+                outcome="restarting_fresh",
+                detail=f"Existing checkpoint {path.name} is missing required columns.",
+            )
         return []
 
     resume_rows: list[dict[str, str]] = []
@@ -126,27 +151,89 @@ def _load_resume_rows(
 
 def _resolve_image_paths(
     config: ClaimReviewConfig, raw_image_paths: str
-) -> tuple[list[str], list[Path], list[str]]:
+) -> tuple[list[str], list[Path], list[str], list[str]]:
     root = project_root()
     base_dir = resolve_path(config.images_base_dir, root)
     relative_paths = split_image_paths(raw_image_paths)
     existing_paths: list[Path] = []
     missing_paths: list[str] = []
+    blocked_paths: list[str] = []
     for relative_path in relative_paths:
-        joined = (
-            (base_dir / relative_path)
-            if not Path(relative_path).is_absolute()
-            else Path(relative_path)
-        )
-        if joined.exists():
-            existing_paths.append(joined)
+        try:
+            candidate = resolve_safe_image_path(relative_path, base_dir)
+        except ImageValidationError:
+            blocked_paths.append(relative_path)
+            continue
+        if candidate.exists() and candidate.is_file():
+            existing_paths.append(candidate)
+            continue
+        try:
+            fallback = resolve_safe_image_path(relative_path, root)
+        except ImageValidationError:
+            blocked_paths.append(relative_path)
+            continue
+        if fallback.exists() and fallback.is_file():
+            existing_paths.append(fallback)
         else:
-            fallback = resolve_path(relative_path, root)
-            if fallback.exists():
-                existing_paths.append(fallback)
-            else:
-                missing_paths.append(relative_path)
-    return relative_paths, existing_paths, missing_paths
+            missing_paths.append(relative_path)
+    return relative_paths, existing_paths, missing_paths, blocked_paths
+
+
+def verify_claim_output(
+    output_row: dict[str, str],
+    *,
+    config: ClaimReviewConfig,
+    available_image_ids: list[str],
+    blocked_paths: list[str],
+) -> tuple[dict[str, str], list[str]]:
+    """Deterministic post-review verification gate mirroring multimodal_verify.md."""
+    violations: list[str] = []
+    verified = dict(output_row)
+    allowed_id_set = set(available_image_ids)
+
+    # 1. Verify supporting_image_ids are strictly a subset of input image IDs.
+    raw_ids = verified.get("supporting_image_ids", "none")
+    if raw_ids != "none":
+        parts = [part.strip() for part in raw_ids.split(";") if part.strip()]
+        invalid_ids = [part for part in parts if part not in allowed_id_set]
+        if invalid_ids:
+            violations.append(f"removed_invalid_image_ids:{','.join(invalid_ids)}")
+            kept = [part for part in parts if part in allowed_id_set]
+            verified["supporting_image_ids"] = ";".join(sorted(dict.fromkeys(kept))) or "none"
+
+    # 2. Enforce allowed enum values across all contract fields.
+    for field in config.output_fields:
+        if not field.allowed_values or field.name == "risk_flags":
+            continue
+        val = verified.get(field.name, "")
+        if val not in field.allowed_values:
+            violations.append(f"invalid_enum:{field.name}={val}")
+            if "unknown" in field.allowed_values:
+                verified[field.name] = "unknown"
+            elif "not_enough_information" in field.allowed_values:
+                verified[field.name] = "not_enough_information"
+
+    # 3. Ensure blocked/unsafe image paths always carry manual_review_required.
+    if blocked_paths:
+        violations.append(f"blocked_unsafe_paths:{len(blocked_paths)}")
+        verified["risk_flags"] = normalize_risk_flags(
+            [verified.get("risk_flags", "none"), "manual_review_required"]
+        )
+
+    # 4. Enforce status/severity/evidence invariants.
+    if verified.get("valid_image") == "false":
+        if verified.get("evidence_standard_met") != "false":
+            verified["evidence_standard_met"] = "false"
+            violations.append("enforced_evidence_false_for_invalid_image")
+        if verified.get("claim_status") != "not_enough_information":
+            verified["claim_status"] = "not_enough_information"
+            violations.append("enforced_nei_for_invalid_image")
+    if verified.get("claim_status") == "not_enough_information":
+        if verified.get("severity") != "unknown":
+            verified["severity"] = "unknown"
+            violations.append("enforced_unknown_severity_for_nei")
+
+    return verified, violations
 
 
 def _format_requirements_text(requirements: list[dict[str, str]]) -> str:
@@ -646,6 +733,9 @@ def run_claim_review(
     contract_path: str | Path,
     *,
     max_rows: int | None = None,
+    offline: bool | None = None,
+    router: Any | None = None,
+    structured_logs: bool = False,
 ) -> RunSummary:
     from .vision_failover import VisionProviderError, make_sequential_vision_router
 
@@ -663,11 +753,25 @@ def run_claim_review(
     requirements = load_evidence_requirements(
         resolve_path(config.evidence_requirements_csv, root)
     )
-    router = make_sequential_vision_router(max_tokens=config.vision.max_tokens)
+    is_offline_mode = (
+        offline
+        if offline is not None
+        else os.getenv("ORCH_OFFLINE", "false").strip().lower() in {"1", "true", "yes", "on"}
+    )
+    active_router = (
+        router
+        if router is not None
+        else make_sequential_vision_router(
+            max_tokens=config.vision.max_tokens,
+            offline=is_offline_mode,
+        )
+    )
 
     started = time.perf_counter()
     run_dir = create_run_dir(root / "artifacts" / "runs", config.name)
     output_path = run_dir / "output.csv"
+    audit_trail = AuditTrail(run_dir / "audit_trail.jsonl")
+    logger = StructuredLogger(enabled=structured_logs)
     resume_source = (
         resolve_path(config.output_csv, root) if config.output_csv else output_path
     )
@@ -676,6 +780,7 @@ def run_claim_review(
         input_rows=input_rows,
         header=config.output_header(),
         identity_columns=config.identity_columns,
+        logger=logger,
     )
     if output_rows:
         _write_output_csv(output_path, output_rows, config.output_header())
@@ -697,20 +802,53 @@ def run_claim_review(
         "prompt_tokens_total": 0,
         "completion_tokens_total": 0,
         "rows_without_usable_images": 0,
+        "blocked_image_paths_total": 0,
+        "verify_violations_total": 0,
     }
     image_count = 0
-    row_delay_seconds = float(os.getenv("ORCH_ROW_DELAY_SECONDS", "3"))
+    row_delay_seconds = (
+        0.0
+        if is_offline_mode
+        else float(os.getenv("ORCH_ROW_DELAY_SECONDS", "3"))
+    )
 
     for row_number, row in enumerate(
         input_rows[len(output_rows) :], start=len(output_rows) + 1
     ):
+        trace_id = new_trace_id()
         user_id = row.get(config.user_id_column, "")
+        row_key = user_id or str(row_number)
+
+        stage_start = time.perf_counter()
         raw_image_paths = row.get(config.image_paths_column, "")
-        relative_paths, image_paths, missing_paths = _resolve_image_paths(
+        relative_paths, image_paths, missing_paths, blocked_paths = _resolve_image_paths(
             config, raw_image_paths
         )
+        max_images = max(1, int(config.vision.max_images_per_row))
+        truncated_images = 0
+        if len(image_paths) > max_images:
+            truncated_images = len(image_paths) - max_images
+            image_paths = image_paths[:max_images]
+        stats["blocked_image_paths_total"] += len(blocked_paths)
         image_ids = image_ids_from_raw(raw_image_paths)
         image_count += len(relative_paths)
+        audit_trail.record(
+            trace_id=trace_id,
+            row_key=row_key,
+            stage="intake_validate",
+            outcome="blocked_paths" if blocked_paths else ("ok" if image_paths else "no_images"),
+            rule_triggered=(
+                f"max_images_per_row={max_images}" if truncated_images else ""
+            ),
+            escalated=bool(blocked_paths or not image_paths),
+            latency_ms=(time.perf_counter() - stage_start) * 1000.0,
+            detail=(
+                f"valid={len(image_paths)} missing={len(missing_paths)} "
+                f"blocked={len(blocked_paths)} truncated={truncated_images}"
+            ),
+        )
+
+        stage_start = time.perf_counter()
         history_row = history_map.get(user_id)
         history_flags = history_risk_flags(history_row)
         claim_text = row.get(config.claim_text_column, "")
@@ -729,21 +867,49 @@ def run_claim_review(
             "object_part_guess": parsed_object_part,
             "image_ids": image_ids,
         }
+        audit_trail.record(
+            trace_id=trace_id,
+            row_key=row_key,
+            stage="extract_context",
+            outcome="ok",
+            rule_triggered=";".join(history_flags) or "none",
+            latency_ms=(time.perf_counter() - stage_start) * 1000.0,
+            detail=f"issue_guess={parsed_issue_type} part_guess={parsed_object_part} reqs={len(relevant_requirements)}",
+        )
 
+        fallback_used = False
+        stage_start = time.perf_counter()
         if not image_paths:
             stats["rows_without_usable_images"] += 1
+            reason = (
+                "Submitted image paths were rejected by safety validation."
+                if blocked_paths
+                else "No readable images were available for automated review."
+            )
             output_row = _claim_review_fallback(
                 row,
                 config=config,
                 history_flags=history_flags,
                 parsed_issue_type=parsed_issue_type,
                 parsed_object_part=parsed_object_part,
-                reason="No readable images were available for automated review.",
+                reason=reason,
                 valid_image="false",
             )
             provider_name = "none"
             model_name = "none"
+            fallback_used = True
             attempt_data: list[dict[str, Any]] = []
+            audit_trail.record(
+                trace_id=trace_id,
+                row_key=row_key,
+                stage="vision_review",
+                outcome="skipped_no_usable_images",
+                provider=provider_name,
+                fallback_used=True,
+                escalated=True,
+                latency_ms=(time.perf_counter() - stage_start) * 1000.0,
+                detail=reason,
+            )
         else:
             prompt_text = _build_review_prompt(
                 config,
@@ -754,9 +920,10 @@ def run_claim_review(
                 image_ids=image_ids,
             )
             try:
-                result = router.review(prompt_text, image_paths)
+                result = active_router.review(prompt_text, image_paths)
                 provider_name = result.provider
                 model_name = result.model
+                fallback_used = bool(getattr(result, "fallback_used", False))
                 stats["provider_calls_total"] += len(result.attempts)
                 for attempt in result.attempts:
                     stats["provider_attempts"].setdefault(attempt.provider, 0)
@@ -778,12 +945,24 @@ def run_claim_review(
                     history_flags=history_flags,
                     parsed_issue_type=parsed_issue_type,
                     parsed_object_part=parsed_object_part,
-                    missing_paths=missing_paths,
+                    missing_paths=missing_paths + blocked_paths,
                 )
                 attempt_data = result.to_dict()["attempts"]
+                audit_trail.record(
+                    trace_id=trace_id,
+                    row_key=row_key,
+                    stage="vision_review",
+                    outcome=output_row.get("claim_status", ""),
+                    provider=provider_name,
+                    fallback_used=fallback_used,
+                    escalated=output_row.get("claim_status") == "not_enough_information",
+                    latency_ms=(time.perf_counter() - stage_start) * 1000.0,
+                    detail=f"model={model_name} attempts={len(attempt_data)}",
+                )
             except VisionProviderError as exc:
                 provider_name = "failover_error"
                 model_name = "none"
+                fallback_used = True
                 stats["rows_without_usable_images"] += 1
                 output_row = _claim_review_fallback(
                     row,
@@ -794,32 +973,80 @@ def run_claim_review(
                     reason=f"Vision review failed after sequential provider fallback: {exc}",
                     valid_image="false",
                 )
-                attempt_data = router.last_attempts_as_dicts()
+                attempt_data = active_router.last_attempts_as_dicts()
                 stats["provider_calls_total"] += len(attempt_data)
                 for attempt in attempt_data:
                     stats["provider_attempts"].setdefault(attempt["provider"], 0)
                     stats["provider_attempts"][attempt["provider"]] += 1
+                audit_trail.record(
+                    trace_id=trace_id,
+                    row_key=row_key,
+                    stage="vision_review",
+                    outcome="provider_failover_exhausted",
+                    rule_triggered=type(exc).__name__,
+                    provider=provider_name,
+                    fallback_used=True,
+                    escalated=True,
+                    latency_ms=(time.perf_counter() - stage_start) * 1000.0,
+                    detail=str(exc),
+                )
+
+        stage_start = time.perf_counter()
+        output_row, verify_violations = verify_claim_output(
+            output_row,
+            config=config,
+            available_image_ids=image_ids,
+            blocked_paths=blocked_paths,
+        )
+        stats["verify_violations_total"] += len(verify_violations)
+        audit_trail.record(
+            trace_id=trace_id,
+            row_key=row_key,
+            stage="verify_gate",
+            outcome="adjusted" if verify_violations else "passed",
+            rule_triggered=";".join(verify_violations) if verify_violations else "contract_ok",
+            provider=provider_name,
+            fallback_used=fallback_used,
+            escalated=output_row.get("claim_status") == "not_enough_information",
+            latency_ms=(time.perf_counter() - stage_start) * 1000.0,
+        )
 
         output_rows.append(output_row)
         _write_output_csv(output_path, output_rows, config.output_header())
         if config.output_csv:
             mirrored_output = resolve_path(config.output_csv, root)
             ensure_directory(mirrored_output.parent)
-            shutil.copyfile(output_path, mirrored_output)
+            tmp_mirror = mirrored_output.with_suffix(mirrored_output.suffix + ".tmp")
+            shutil.copyfile(output_path, tmp_mirror)
+            os.replace(tmp_mirror, mirrored_output)
+
+        logger.emit(
+            event="claim_row_completed",
+            trace_id=trace_id,
+            stage="checkpoint_persist",
+            row_key=row_key,
+            provider=provider_name,
+            fallback_used=fallback_used,
+            outcome=output_row.get("claim_status", ""),
+        )
         print(
             f"[claim-review] row {row_number}/{len(input_rows)} "
-            f"provider={provider_name} model={model_name} "
+            f"trace={trace_id} provider={provider_name} model={model_name} "
             f"status={output_row.get('claim_status', '')}",
             flush=True,
         )
         review_rows.append(
             {
                 "row_number": row_number,
-                "row_key": user_id or str(row_number),
+                "row_key": row_key,
+                "trace_id": trace_id,
                 "provider": provider_name,
                 "model": model_name,
+                "fallback_used": fallback_used,
                 "image_ids": image_ids,
                 "missing_paths": missing_paths,
+                "blocked_paths": blocked_paths,
+                "verify_violations": verify_violations,
                 "parsed_issue_type": parsed_issue_type,
                 "parsed_object_part": parsed_object_part,
                 "requirements": relevant_requirements,
@@ -830,7 +1057,7 @@ def run_claim_review(
         transcript_rows.append(
             {
                 "row_number": row_number,
-                "row_key": user_id or str(row_number),
+                "row_key": row_key,
                 "claim_object": claim_object,
                 "parsed_issue_type": parsed_issue_type,
                 "parsed_object_part": parsed_object_part,
@@ -852,7 +1079,9 @@ def run_claim_review(
     if config.output_csv:
         mirrored_output = resolve_path(config.output_csv, root)
         ensure_directory(mirrored_output.parent)
-        shutil.copyfile(output_path, mirrored_output)
+        tmp_mirror = mirrored_output.with_suffix(mirrored_output.suffix + ".tmp")
+        shutil.copyfile(output_path, tmp_mirror)
+        os.replace(tmp_mirror, mirrored_output)
 
     prompt_hashes = {
         "system": sha256_file(resolve_path(config.prompts.system, root)),
@@ -865,9 +1094,11 @@ def run_claim_review(
         "run_timestamp_utc": iso_utc_now(),
         "contract_name": config.name,
         "contract_path": _display_path(contract_file, root),
+        "offline_mode": is_offline_mode,
         "rows_processed": len(output_rows),
         "images_processed": image_count,
         "output_csv": _display_path(output_path, root),
+        "audit_trail_jsonl": _display_path(audit_trail.path, root),
         "provider_stats": stats,
         "contract_hash": sha256_text(stable_json(config.to_dict())),
         "prompt_hashes": prompt_hashes,
@@ -889,8 +1120,6 @@ def run_claim_review(
     evaluation: dict[str, Any] | None = None
     if config.expected_csv:
         expected_path = resolve_path(config.expected_csv, root)
-        # Only score predictions when the run input is the labeled sample file.
-        # Final claims.csv predictions should not be compared against sample rows.
         if expected_path.exists() and expected_path.resolve() == input_path.resolve():
             evaluation = evaluate_claim_review_csv(
                 expected_path,
@@ -918,7 +1147,7 @@ def run_claim_review(
         run_dir=_display_path(run_dir, root),
         output_csv=_display_path(output_path, root),
         rows_processed=len(output_rows),
-        provider="vision_failover",
+        provider="offline" if is_offline_mode else "vision_failover",
         model=stats.get("primary_provider", "dynamic"),
         evaluation_path=_display_path(evaluation_path, root)
         if evaluation_path

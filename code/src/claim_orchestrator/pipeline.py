@@ -58,6 +58,13 @@ def build_query(row: dict[str, str], text_columns: list[str]) -> str:
     return "\n".join(parts)
 
 
+def _display_path(path: Path, root: Path) -> str:
+    try:
+        return str(path.relative_to(root))
+    except ValueError:
+        return str(path)
+
+
 def _first_allowed_values(contract: ChallengeContract, kind: str) -> list[str]:
     for field in contract.output_fields:
         if field_kind(field.name) == kind:
@@ -184,14 +191,14 @@ def run_contract(
     manifest = {
         "run_timestamp_utc": iso_utc_now(),
         "contract_name": contract.name,
-        "contract_path": str(contract_file.relative_to(root)),
+        "contract_path": _display_path(contract_file, root),
         "provider": provider.name,
         "model": getattr(provider, "model", ""),
         "rows_processed": len(output_rows),
         "chunk_count": len(chunks),
         "input_csv": contract.input_csv,
         "corpus_dir": contract.corpus_dir,
-        "output_csv": str(output_path.relative_to(root)),
+        "output_csv": _display_path(output_path, root),
         "contract_hash": sha256_text(str(contract.to_dict())),
         "prompt_hashes": prompt_hashes,
     }
@@ -217,12 +224,12 @@ def run_contract(
             write_json(evaluation_path, evaluation)
 
     return RunSummary(
-        run_dir=str(run_dir.relative_to(root)),
-        output_csv=str(output_path.relative_to(root)),
+        run_dir=_display_path(run_dir, root),
+        output_csv=_display_path(output_path, root),
         rows_processed=len(output_rows),
         provider=provider.name,
         model=getattr(provider, "model", ""),
-        evaluation_path=str(evaluation_path.relative_to(root))
+        evaluation_path=_display_path(evaluation_path, root)
         if evaluation_path
         else None,
     )

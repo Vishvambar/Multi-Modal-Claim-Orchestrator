@@ -29,11 +29,14 @@ class ImageUtilsTests(unittest.TestCase):
     def test_openai_compatible_image_content(self) -> None:
         with TemporaryDirectory() as tmpdir:
             image_path = Path(tmpdir) / "sample.jpg"
-            image_path.write_bytes(b"fake-image-bytes")
+            image_path.write_bytes(b"\xff\xd8\xff\xe0" + b"fake-jpeg-bytes")
             content = build_openai_compatible_image_content("check this", [image_path])
             self.assertEqual(content[0]["type"], "text")
-            self.assertEqual(content[1]["type"], "image_url")
-            self.assertIn("data:image/jpeg;base64,", content[1]["image_url"]["url"])
+            self.assertEqual(content[0]["text"], "check this")
+            self.assertEqual(content[1]["type"], "text")
+            self.assertIn("Image ID: sample", str(content[1]["text"]))
+            self.assertEqual(content[2]["type"], "image_url")
+            self.assertIn("data:image/jpeg;base64,", content[2]["image_url"]["url"])
 
 
 if __name__ == "__main__":

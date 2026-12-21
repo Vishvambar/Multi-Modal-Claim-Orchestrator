@@ -202,6 +202,16 @@ def main() -> None:
         default="output.csv",
         help="Output CSV path relative to the repo root",
     )
+    parser.add_argument(
+        "--offline",
+        action="store_true",
+        help="Run deterministically offline without calling external vision APIs",
+    )
+    parser.add_argument(
+        "--structured-logs",
+        action="store_true",
+        help="Emit single-line JSON structured logs to stderr",
+    )
     args = parser.parse_args()
 
     if args.contract:
@@ -215,7 +225,12 @@ def main() -> None:
         contract_path = temp_dir / "contract.toml"
         contract_path.write_text(contract_text, encoding="utf-8")
 
-    summary = run_claim_review(contract_path, max_rows=args.max_rows)
+    summary = run_claim_review(
+        contract_path,
+        max_rows=args.max_rows,
+        offline=True if args.offline else None,
+        structured_logs=args.structured_logs,
+    )
     print(stable_json(asdict(summary)))
 
 

@@ -1,330 +1,152 @@
-# Multi-Modal Claim Orchestrator 
+# Multi-Modal Claim Orchestrator (`claim_orchestrator`)
 
-An image-first, fault-tolerant pipeline that utilizes multi-modal LLMs to verify insurance damage claims. 
-
-**The Engineering Challenge:** 
-Processing high-resolution images through LLM APIs (Groq, Gemini, GPT-4o) frequently results in `413 Request Entity Too Large` crashes, `429 Rate Limit` blocks, and corrupted JSON outputs. 
-
-**The Solution:**
-This system introduces a robust **5-Layer Sequential Vision Router**. If a primary model (like Groq's Llama 4) fails due to rate limits or timeouts, the payload is dynamically intercepted, normalized (auto-downscaled via LANCZOS to sub-2MB), and seamlessly routed to the next available provider without dropping the process. 
-
-Coupled with deterministic JSON brace-counting extraction and per-row checkpointing, this pipeline guarantees 100% completion of asynchronous visual data processing without data loss.
-
-## Table of Contents
-
-- [Approach Overview](#approach-overview)
-- [Architecture](#architecture)
-- [Setup Instructions](#setup-instructions)
-- [How to Run](#how-to-run)
-- [Project Structure](#project-structure)
-- [Configuration Reference](#configuration-reference)
-- [Design Decisions](#design-decisions)
-- [Evaluation & Operational Analysis](#evaluation--operational-analysis)
-
----
-
-## Approach Overview
-
-Each claim row consists of one or more images, a customer–support conversation, optional user history, and a set of minimum evidence requirements. The system processes every row through the following pipeline:
-
-1. **Claim Extraction** — Parse the `user_claim` conversation to identify the reported damage type and the object part involved.
-2. **Evidence Requirement Matching** — Look up the relevant `evidence_requirements.csv` entries for the claim's `claim_object` and damage type.
-3. **Image Preprocessing** — Normalize image formats (AVIF-in-JPEG detection, format conversion) and automatically downscale any image exceeding 2 MB to 1024×1024 using LANCZOS resampling to prevent `413 Request Entity Too Large` API errors.
-4. **Multimodal Vision Review** — Send the system prompt, review prompt (containing the conversation, evidence requirements, and user history context), and all images to a vision-capable LLM. The model returns a structured JSON verdict.
-5. **Deterministic Post-Processing** — Normalize every output field against the allowed value lists defined in the contract. Enforce business rules (e.g., severity must be `unknown` when `claim_status` is `not_enough_information`; `supporting_image_ids` must be `none` when claim is contradicted).
-6. **Per-Row Checkpointing** — Write each completed row to `output.csv` immediately, enabling safe resume if the process is interrupted.
-
-### Key Principles
-
-- **Images are the primary source of truth.** The LLM is instructed to ground every decision in what is visually observable.
-- **User history adds risk context only.** It must never override clear visual evidence.
-- **Prompt injection defense.** The system prompt explicitly instructs the model to ignore any text or instructions embedded within images.
-- **Conservative fallback.** If all API providers fail for a row, the system emits a safe `not_enough_information` verdict rather than crashing.
-
----
+An image-first, fault-tolerant, **offline-first** pipeline for verifying damage claims (`car`, `laptop`, `package`) using submitted photographs, a customer-support claim conversation, user risk history, and minimum evidence requirements.
 
 ## Architecture
 
+```text
++-----------------------------------------------------------------------+
+| Inputs (Immutable Raw Data)                                           |
+|  claims.csv | user_history.csv | evidence_requirements.csv | images/  |
++-----------------------------------+-----------------------------------+
+                                    |
+                                    v
++-----------------------------------------------------------------------+
+| Stage 1: Intake & Safe Path Validation (image_utils.py)               |
+|  - Validate TOML contract (14 required columns, allowed enums)        |
+|  - Block ../ traversal, symlink escapes, URLs, null bytes, >25 MB     |
+|  - Enforce max_images_per_row & atomic resume checkpoint              |
++-----------------------------------+-----------------------------------+
+                                    |
+                                    v
++-----------------------------------------------------------------------+
+| Stage 2: Deterministic Extraction & Context (multimodal_helpers.py)   |
+|  - Parse user_claim -> issue_type_guess, object_part_guess            |
+|  - Join user_history.csv (risk context only)                          |
+|  - Score & select top-5 evidence_requirements.csv rules               |
++-----------------------------------+-----------------------------------+
+                                    |
+                                    v
++-----------------------------------------------------------------------+
+| Stage 3: Image Preprocessing (image_utils.py)                         |
+|  - Magic-byte MIME detection (JPEG/PNG/WEBP/GIF/AVIF)                 |
+|  - AVIF -> JPEG conversion cached in .orchestrate_image_cache/        |
+|  - Auto-downscale > 2 MB to 1024x1024 (LANCZOS, q=85)                 |
++-----------------------------------+-----------------------------------+
+                                    |
+                                    v
++-----------------------------------------------------------------------+
+| Stage 4: Vision Review via Provider Interface (vision_failover.py)    |
+|  - Offline mode (--offline / ORCH_OFFLINE=true): deterministic check  |
+|  - Live mode: SequentialVisionRouter (explicit timeouts + retries)    |
+|    groq_llama -> gemini -> github_models -> openrouter -> groq_qwen   |
+|  - Typed errors: ProviderTimeoutError / ProviderUpstreamError         |
++-----------------------------------+-----------------------------------+
+                                    |
+                                    v
++-----------------------------------------------------------------------+
+| Stage 5: Deterministic Verification Gate (claim_review_pipeline.py)   |
+|  - Enum clamping, supporting_image_ids allow-list, invariant checks   |
+|  - Conservative fallback on missing/unsafe images or failed failover  |
++-----------------------------------+-----------------------------------+
+                                    |
+                                    v
++-----------------------------------------------------------------------+
+| Stage 6: Atomic Persistence, Audit Trail & Evaluation                 |
+|  - Atomic output.csv checkpoint (tmp + fsync + os.replace)            |
+|  - Append-only audit_trail.jsonl (trace_id, stage, latency_ms, rule)  |
+|  - Structured JSON logs (secret-redacted)                             |
+|  - manifest.json, claim_reviews.jsonl, run_transcript.md              |
++-----------------------------------------------------------------------+
 ```
-┌──────────────────────────────────────────────────────────┐
-│                    main.py (CLI Entry)                    │
-│  Reads dataset CSVs, builds TOML contract, invokes       │
-│  the claim review pipeline                               │
-└──────────────────────┬───────────────────────────────────┘
-                       │
-                       ▼
-┌──────────────────────────────────────────────────────────┐
-│             claim_review_pipeline.py                      │
-│  For each row:                                           │
-│    1. Build prompt from templates + row data              │
-│    2. Resolve image paths                                 │
-│    3. Call SequentialVisionRouter                          │
-│    4. Normalize + validate output fields                  │
-│    5. Checkpoint row to output.csv                        │
-└──────────────────────┬───────────────────────────────────┘
-                       │
-                       ▼
-┌──────────────────────────────────────────────────────────┐
-│         SequentialVisionRouter (vision_failover.py)       │
-│                                                          │
-│  5-Layer Provider Fallback Chain:                         │
-│                                                          │
-│   ┌─────────────┐   ┌──────────────┐   ┌──────────────┐ │
-│   │ 1. Groq     │──▸│ 2. Gemini    │──▸│ 3. GitHub    │ │
-│   │ Llama Scout │   │ 2.5 Flash    │   │ GPT-4o       │ │
-│   └─────────────┘   └──────────────┘   └──────────────┘ │
-│          │                                    │          │
-│          ▼                                    ▼          │
-│   ┌──────────────┐              ┌──────────────────┐     │
-│   │ 4. OpenRouter│◂─────────────│ 5. Groq Qwen 3.6 │     │
-│   │ Gemma        │              │ (last resort)     │     │
-│   └──────────────┘              └──────────────────┘     │
-│                                                          │
-│  On 429/413/timeout: catch → log attempt → next provider │
-│  On full cycle exhaust: cooldown → retry cycle            │
-└──────────────────────┬───────────────────────────────────┘
-                       │
-                       ▼
-┌──────────────────────────────────────────────────────────┐
-│                  image_utils.py                           │
-│  - AVIF/WebP → JPEG conversion with caching              │
-│  - Auto-downscale images > 2 MB (LANCZOS, 1024×1024)     │
-│  - Base64 encoding for API payloads                       │
-└──────────────────────────────────────────────────────────┘
-```
 
----
-
-## Setup Instructions
-
-### Prerequisites
-
-- Python 3.10 or later
-- `pip` package manager
-- At least one vision-capable API key (see below)
-
-### 1. Clone and enter the repository
+## Setup
 
 ```bash
-git clone https://github.com/Vishvambar/hr-orchestrate.git
-cd hr-orchestrate
-```
-
-### 2. Create a virtual environment (recommended)
-
-```bash
-python -m venv venv
-source venv/bin/activate        # Linux / macOS
-# venv\Scripts\activate         # Windows
-```
-
-### 3. Install dependencies
-
-```bash
+python3 -m venv venv
+source venv/bin/activate
 pip install -r code/requirements.txt
+pip install -e . --no-deps
+cp .env.example .env
 ```
 
-Dependencies are minimal by design:
+## Quick Start
 
-| Package              | Purpose                                              |
-|----------------------|------------------------------------------------------|
-| `openai>=1.93.0`     | OpenAI-compatible SDK for GitHub Models & OpenRouter  |
-| `pillow>=10.0.0`     | Image resizing and format conversion                  |
-| `pillow-avif-plugin` | AVIF format support for mislabeled image containers   |
-
-> **Note:** The Groq SDK (`groq`) and Google Gemini API are called via their respective native HTTP clients and do not require additional pip packages beyond those listed above.
-
-### 4. Configure API keys
-
-Copy the example environment file and fill in your keys:
+### 1. Offline Mode (Zero API Keys Required)
 
 ```bash
-cp code/.env.example code/.env
+# Multimodal claim review on sample_claims.csv (deterministic offline check)
+python -m claim_orchestrator run-claims --contract challenge/current/contract.toml --offline --structured-logs
+
+# Or via standalone code/ entrypoint
+python code/evaluation/main.py --offline --max-rows 5 --output code/evaluation/sample_predictions.csv
+
+# Legacy text-retrieval demo
+python -m claim_orchestrator demo --provider rule-based
 ```
 
-Edit `code/.env` with at least one provider:
+### 2. Live Vision Failover Mode
 
-```env
-# Primary — Groq (free tier, 500k TPD)
-GROQ_API_KEY=gsk_your_key_here
-
-# Secondary — Google Gemini (free tier)
-GEMINI_API_KEY=your_key_here
-
-# Tertiary — GitHub Models (free tier)
-GITHUB_TOKEN=your_token_here
-
-# Quaternary — OpenRouter (free tier)
-OPENROUTER_API_KEY=your_key_here
-
-# Provider execution order (left = highest priority)
-ORCH_PROVIDER_ORDER=groq_llama,gemini,github_models,openrouter,groq_qwen
-
-# Rate-limit mitigation
-ORCH_ROW_DELAY_SECONDS=5
-ORCH_RESUME_OUTPUT=true
-```
-
-### 5. Place the dataset
-
-Ensure the `dataset/` directory is at the repository root:
-
-```
-.
-├── dataset/
-│   ├── claims.csv              # or test.csv
-│   ├── sample_claims.csv       # labeled sample for local evaluation
-│   ├── user_history.csv
-│   ├── evidence_requirements.csv
-│   └── images/
-│       ├── sample/case_001/...
-│       └── test/case_001/...
-└── code/
-    ├── main.py
-    └── ...
-```
-
----
-
-## How to Run
-
-### Full evaluation (all 44 test rows)
+Set at least one provider key in `.env` (or `code/.env`) and disable offline mode (`ORCH_OFFLINE=false`):
 
 ```bash
 python code/main.py --output output.csv
 ```
 
-### Limit to N rows (for testing)
+Resume is enabled by default (`ORCH_RESUME_OUTPUT=true`): re-running skips already checkpointed rows safely.
+
+### 3. Evaluate Predictions
 
 ```bash
-python code/main.py --output output.csv --max-rows 5
+python -m claim_orchestrator evaluate-claims \
+  --expected dataset/sample_claims.csv \
+  --predicted code/evaluation/sample_predictions.csv
 ```
 
-### Resume an interrupted run
-
-The pipeline automatically detects existing rows in `output.csv` and skips them:
+### 4. Tests & Compile Check
 
 ```bash
-# If the process was interrupted at row 20, just re-run:
-python code/main.py --output output.csv
-# → resumes from row 21
+python -m compileall -q src code/src code/main.py code/evaluation tests
+python -m unittest discover -s tests -p 'test_*.py' -v
 ```
 
-### Sample evaluation (labeled data)
+### 5. Docker (Offline Default)
 
 ```bash
-python code/evaluation/main.py --output code/evaluation/sample_predictions.csv
+docker build -t claim-orchestrator .
+docker run --rm -v "$(pwd)/dataset:/app/dataset:ro" claim-orchestrator
 ```
 
-### Output
+## Sample Smoke Output
 
-- **`output.csv`** — Predictions for all rows with the 14 required columns
-- **`artifacts/runs/<timestamp>/`** — Run logs, manifest, resolved contract, and per-row JSONL
+See [docs/sample_smoke_output.json](docs/sample_smoke_output.json) for a verified offline smoke run output, including run summary and sample `audit_trail.jsonl` entries.
 
----
+## Environment Variables (Live Mode Only)
 
-## Project Structure
+| Variable | Default | Purpose |
+| --- | --- | --- |
+| `ORCH_OFFLINE` | `false` (`true` in `.env.example` / Docker) | Force deterministic offline provider |
+| `GROQ_API_KEY` | — | Groq API key for Llama & Qwen vision |
+| `GROQ_MODEL` | `meta-llama/llama-4-scout-17b-16e-instruct` | Primary Groq vision model |
+| `GROQ_QWEN_MODEL` | `qwen/qwen3.6-27b` | Secondary Groq vision model |
+| `GEMINI_API_KEY` | — | Google Gemini API key |
+| `GEMINI_MODEL` | `gemini-2.5-flash` | Gemini vision model |
+| `GITHUB_TOKEN` | — | GitHub Models token |
+| `GITHUB_MODEL` | `gpt-4o` | GitHub Models vision model |
+| `OPENROUTER_API_KEY` | — | OpenRouter API key |
+| `OPENROUTER_MODEL` | `google/gemma-4-31b-it:free` | OpenRouter vision model |
+| `ORCH_PROVIDER_ORDER` | `github_models,gemini,openrouter` | Comma-separated provider failover order |
+| `ORCH_VISION_MAX_RETRIES` | `1` | Transient retry count per provider |
+| `ORCH_VISION_RETRY_BACKOFF_SECONDS` | `1` | Linear backoff base for transient retries |
+| `ORCH_VISION_COOLDOWN_SECONDS` | `15` | Delay between full failover cycles |
+| `ORCH_VISION_MAX_CYCLES` | `2` | Maximum full failover cycles |
+| `ORCH_ROW_DELAY_SECONDS` | `3` | Inter-row throttle in live mode (always `0` offline) |
+| `ORCH_RESUME_OUTPUT` | `true` | Skip already completed rows in `output.csv` |
+| `ORCH_IMAGE_DETAIL` | `auto` | OpenAI-compatible image detail (`auto`/`low`/`high`) |
+| `ORCH_USE_FEW_SHOT` | `false` | Prepend `multimodal_few_shot.md` examples |
 
-```
-code/
-├── main.py                          # CLI entrypoint
-├── README.md                        # This file
-├── requirements.txt                 # Python dependencies
-├── .env.example                     # Template for API keys
-│
-├── configs/
-│   └── prompts/
-│       ├── multimodal_system.md     # System prompt (rules, injection defense)
-│       ├── multimodal_review.md     # Per-row review prompt template
-│       ├── multimodal_verify.md     # Verification prompt (unused, reserved)
-│       └── multimodal_few_shot.md   # Few-shot examples (optional)
-│
-├── src/claim_orchestrator/
-│   ├── claim_review_pipeline.py     # Main pipeline loop
-│   ├── claim_review_config.py       # TOML contract loader
-│   ├── vision_failover.py           # 5-layer provider router
-│   ├── image_utils.py               # Image preprocessing & downscaling
-│   ├── multimodal_helpers.py        # Prompt builder & output normalizer
-│   ├── multimodal_evaluation.py     # Set-aware field evaluation
-│   ├── artifacts.py                 # Run artifact management
-│   └── utils.py                     # Stable JSON serialization
-│
-├── evaluation/
-│   ├── main.py                      # Sample evaluation runner
-│   ├── experiment_loop.py           # Prompt/parameter experiments
-│   └── evaluation_report.md         # Operational analysis
-│
-└── docs/
-    └── interview_cheatsheet.md      # AI Judge interview preparation
-```
+## Honest Failure Modes
 
----
-
-## Configuration Reference
-
-| Environment Variable            | Default                                     | Description                                                         |
-|---------------------------------|---------------------------------------------|---------------------------------------------------------------------|
-| `GROQ_API_KEY`                  | —                                           | Groq API key for Llama and Qwen models                              |
-| `GEMINI_API_KEY`                | —                                           | Google AI Studio API key                                            |
-| `GITHUB_TOKEN`                  | —                                           | GitHub personal access token for GPT-4o                             |
-| `OPENROUTER_API_KEY`            | —                                           | OpenRouter API key for Gemma and other models                       |
-| `ORCH_PROVIDER_ORDER`           | `groq_llama,gemini,github_models,openrouter,groq_qwen` | Comma-separated failover priority                    |
-| `ORCH_ROW_DELAY_SECONDS`       | `5`                                         | Delay between rows to respect RPM limits                            |
-| `ORCH_VISION_COOLDOWN_SECONDS` | `15`                                        | Wait time after a full provider cycle fails before retrying         |
-| `ORCH_VISION_MAX_CYCLES`       | `2`                                         | Maximum retry cycles through the entire provider list               |
-| `ORCH_RESUME_OUTPUT`           | `true`                                      | Skip already-completed rows in `output.csv`                         |
-| `ORCH_IMAGE_DETAIL`            | `auto`                                      | Image detail level sent to OpenAI-compatible providers              |
-
----
-
-## Design Decisions
-
-### Why 5 providers instead of 1?
-
-Free-tier API limits are strict (Groq: 500k tokens/day, Gemini: 20 RPM, GitHub: rate-limited). A single provider would fail partway through the 44-row dataset. The sequential router guarantees that if one provider hits its limit, the next one picks up seamlessly — no data loss, no crashes.
-
-### Why Llama 4 Scout as primary?
-
-We tested Qwen 3.6 27B first. While its analysis quality was high, it generated excessive `<think>` reasoning tokens that consumed the 1200-token output budget and truncated the JSON response. Llama 4 Scout produces clean, structured JSON without chain-of-thought overhead, making it the ideal primary.
-
-### Why auto-downscale images?
-
-Row 43 in the test dataset contains high-resolution images exceeding 2 MB. Without downscaling, every provider rejects the payload with a `413 Request Entity Too Large` error. The LANCZOS downscaler (1024×1024, quality 85) preserves enough visual detail for damage assessment while keeping payloads under API limits.
-
-### Why brace-counting JSON extraction?
-
-LLMs occasionally wrap JSON in markdown code fences, prepend reasoning text, or produce partial outputs. The brace-counting parser (`_parse_json_object`) reliably extracts the JSON object regardless of surrounding noise, making the pipeline robust against inconsistent model output formatting.
-
-### Why per-row checkpointing?
-
-A 44-row run takes ~20 minutes on free-tier APIs with rate-limit delays. If the process is interrupted at row 30, per-row checkpointing ensures rows 1–30 are preserved and the next run resumes from row 31 — no wasted API calls.
-
----
-
-## Evaluation & Operational Analysis
-
-See [`evaluation/evaluation_report.md`](evaluation/evaluation_report.md) for full operational metrics including:
-
-- Token usage estimates (~105k input, ~8k output across 44 rows)
-- Provider attempt distribution (Groq Llama: 44, Gemini: 23, GitHub: 22, OpenRouter: 13, Groq Qwen: 8)
-- Approximate runtime (~20 minutes with rate-limit delays)
-- Cost analysis ($0.00 actual on free tiers; $0.34 theoretical at paid rates)
-
-### Output Schema
-
-| Column                         | Type     | Example Values                              |
-|--------------------------------|----------|---------------------------------------------|
-| `user_id`                      | string   | `user_001`                                  |
-| `image_paths`                  | string   | `images/test/case_001/img_1.jpg`            |
-| `user_claim`                   | string   | Conversation transcript                     |
-| `claim_object`                 | enum     | `car`, `laptop`, `package`                  |
-| `evidence_standard_met`        | boolean  | `true`, `false`                             |
-| `evidence_standard_met_reason` | string   | Free-text reasoning                         |
-| `risk_flags`                   | set      | `none`, `blurry_image;user_history_risk`    |
-| `issue_type`                   | enum     | `dent`, `scratch`, `crack`, `unknown`       |
-| `object_part`                  | enum     | `front_bumper`, `screen`, `box`, `unknown`  |
-| `claim_status`                 | enum     | `supported`, `contradicted`, `not_enough_information` |
-| `claim_status_justification`   | string   | Image-grounded explanation                  |
-| `supporting_image_ids`         | set      | `img_1`, `img_1;img_2`, `none`              |
-| `valid_image`                  | boolean  | `true`, `false`                             |
-| `severity`                     | enum     | `low`, `medium`, `high`, `unknown`, `none`  |
+- **Offline mode does not interpret pixels:** It validates image presence, readability, file size limits, path safety, schemas, context extraction, and audit trails, emitting `not_enough_information` + `manual_review_required`.
+- **Upstream rate limits & latency:** Free-tier vision APIs can throttle or return `429`/`503`; sequential failover preserves completion at the cost of higher runtime (~20 min for 44 rows).
+- **Ambiguous/unusable images:** Missing, corrupt, oversized (>25 MB), or path-traversal image entries are safely rejected and escalated to `not_enough_information` rather than crashing or leaking local files.

@@ -34,6 +34,16 @@ def _build_parser() -> argparse.ArgumentParser:
     )
     run_claims.add_argument("--contract", required=True)
     run_claims.add_argument("--max-rows", type=int, default=None)
+    run_claims.add_argument(
+        "--offline",
+        action="store_true",
+        help="Run deterministically offline without calling external vision APIs",
+    )
+    run_claims.add_argument(
+        "--structured-logs",
+        action="store_true",
+        help="Emit single-line JSON structured logs to stderr",
+    )
 
     inspect = subparsers.add_parser(
         "inspect", help="Inspect retrieval results for a query"
@@ -107,7 +117,12 @@ def main() -> None:
         return
 
     if args.command == "run-claims":
-        summary = run_claim_review(args.contract, max_rows=args.max_rows)
+        summary = run_claim_review(
+            args.contract,
+            max_rows=args.max_rows,
+            offline=True if args.offline else None,
+            structured_logs=args.structured_logs,
+        )
         print(stable_json(asdict(summary)))
         return
 

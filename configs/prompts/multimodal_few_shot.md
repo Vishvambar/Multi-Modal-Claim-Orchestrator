@@ -7,7 +7,7 @@ Output pattern:
   "evidence_standard_met": true,
   "evidence_standard_met_reason": "The laptop screen is clearly visible and illuminated enough to evaluate the claimed damage.",
   "risk_flags": ["none"],
-  "issue_type": "broken_screen",
+  "issue_type": "crack",
   "object_part": "screen",
   "claim_status": "supported",
   "claim_status_justification": "The visible cracks on the laptop screen match the user's claimed damage.",

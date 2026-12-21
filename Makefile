@@ -1,6 +1,6 @@
 PY := ./venv/bin/python
 
-.PHONY: install demo inspect-demo test package
+.PHONY: install demo inspect-demo test
 
 install:
 	$(PY) -m pip install -e .
@@ -13,6 +13,3 @@ inspect-demo:
 
 test:
 	$(PY) -m unittest discover -s tests -p 'test_*.py'
-
-package:
-	sh scripts/package_submission.sh

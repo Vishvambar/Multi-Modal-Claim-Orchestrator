@@ -30,5 +30,10 @@ challenge/current/*
 /dataset/output.csv
 /code.zip
 .DS_Store
+Thumbs.db
+*.tmp
+*.bak
+*.db
+*.sqlite*
 .orchestrate_image_cache/
 /code/artifacts/runs/
