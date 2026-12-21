@@ -119,3 +119,4 @@ class StructuredLogger:
             self._stream.write("\n")
             self._stream.flush()
         return payload
+

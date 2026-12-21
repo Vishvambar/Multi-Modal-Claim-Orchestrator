@@ -106,7 +106,7 @@ python -m claim_orchestrator evaluate-claims \
 ### 4. Tests & Compile Check
 
 ```bash
-python -m compileall -q src code/src code/main.py code/evaluation tests
+python -m compileall -q src code/main.py code/evaluation tests
 python -m unittest discover -s tests -p 'test_*.py' -v
 ```
 

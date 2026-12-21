@@ -43,4 +43,5 @@
 
 - Free-tier API quotas and rate limits still govern live throughput and latency (~20 min for 44 rows with conservative delays).
 - Offline mode cannot visually adjudicate damage; it validates files, context, policy rules, schemas, and audit trails end-to-end.
-- `code/` mirrors `src/claim_orchestrator/` and `configs/prompts/` for standalone execution; any future edits should keep both synced (or consolidate into a single package layout).
+- Single source of truth: duplicate `code/src/` and `code/configs/` copies were removed; `code/main.py` and `code/evaluation/*` import directly from the installed `claim_orchestrator` package and use root `configs/prompts/`.
+

@@ -18,8 +18,7 @@ COPY configs/ ./configs/
 COPY challenge/current/contract.toml ./challenge/current/contract.toml
 COPY examples/ ./examples/
 COPY code/main.py ./code/main.py
-COPY code/configs/ ./code/configs/
-COPY code/src/ ./code/src/
 COPY code/evaluation/ ./code/evaluation/
 
 CMD ["python", "-m", "claim_orchestrator", "run-claims", "--contract", "challenge/current/contract.toml", "--offline"]
+

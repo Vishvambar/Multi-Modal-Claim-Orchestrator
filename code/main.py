@@ -7,9 +7,7 @@ from dataclasses import asdict
 from pathlib import Path
 
 CODE_ROOT = Path(__file__).resolve().parent
-SRC_ROOT = CODE_ROOT / "src"
-if str(SRC_ROOT) not in sys.path:
-    sys.path.insert(0, str(SRC_ROOT))
+REPO_ROOT = CODE_ROOT.parent
 
 from claim_orchestrator.claim_review_pipeline import run_claim_review
 from claim_orchestrator.utils import stable_json
@@ -75,12 +73,12 @@ def _default_contract_text(dataset_dir: Path, output_path: Path) -> str:
 
     return f"""name = "multi_modal_evidence_review"
 summary = "Verify damage claims using images as the primary source of truth, plus user conversation, user history, and minimum evidence requirements."
-input_csv = "../{_rel(test_csv)}"
-expected_csv = "../{_rel(sample_csv)}"
-output_csv = "../{_rel(output_path)}"
-user_history_csv = "../{_rel(user_history_csv)}"
-evidence_requirements_csv = "../{_rel(requirements_csv)}"
-images_base_dir = "../{_rel(images_base_dir)}"
+input_csv = "{_rel(test_csv)}"
+expected_csv = "{_rel(sample_csv)}"
+output_csv = "{_rel(output_path)}"
+user_history_csv = "{_rel(user_history_csv)}"
+evidence_requirements_csv = "{_rel(requirements_csv)}"
+images_base_dir = "{_rel(images_base_dir)}"
 image_paths_column = "image_paths"
 claim_text_column = "user_claim"
 claim_object_column = "claim_object"

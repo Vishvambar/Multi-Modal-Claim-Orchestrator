@@ -8,11 +8,8 @@ from dataclasses import asdict
 from pathlib import Path
 
 CODE_ROOT = Path(__file__).resolve().parents[1]
-SRC_ROOT = CODE_ROOT / "src"
 if str(CODE_ROOT) not in sys.path:
     sys.path.insert(0, str(CODE_ROOT))
-if str(SRC_ROOT) not in sys.path:
-    sys.path.insert(0, str(SRC_ROOT))
 
 from evaluation.main import _sample_contract_text  # noqa: E402
 from main import _find_dataset_dir  # noqa: E402
